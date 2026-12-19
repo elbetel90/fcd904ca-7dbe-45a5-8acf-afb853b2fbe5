@@ -1,0 +1,201 @@
+EVALUATION — Larkspur Pantry "box desk"
+Source: mold.json, CONTRACT.md, stages/analyse.txt, stages/plan.txt, counter/, rules/.
+Method: full test run, static review against the contract and the client rules, plus
+targeted in-memory probes of the rule functions. No code or test file was changed.
+
+TEST RUN
+  python -m unittest discover -s counter/tests -v
+  Result: 23 tests run, 23 passed, 0 failed (8.3s).
+  Covered: process startup/health/token/smoke/burst/no-writes, world envelope
+  unwrapping, MCP transport, store idempotency.
+  Not covered: rules/tests is empty; there are no tests for the client workflows.
+
+CHECKLIST
+
+1. Factory contract and process lifecycle — PASS
+   - Refuses FACTORY_TOKEN / REGISTRATION_SECRET before listening; binds 127.0.0.1;
+     prints BIND= and PORT=; /health answers; /deliver requires the app token.
+   - Smoke delivery without a ticket is declined without a world call; unknown
+     delivery kinds are rejected; webhook and schedule kinds are answered.
+   - Deliveries are served on separate threads; the burst test passes.
+   - State is kept in APP_STATE_DIR; the app writes nothing into its own folder.
+   - World calls are logged to stderr without the token.
+
+2. World client and result handling — PASS
+   - HTTPS is required; MCP initialize/session handling works; the three-layer
+     envelope is unwrapped to data.response.
+   - Refusals stay data; service_unavailable raises a retryable ToolError.
+   - Mutating calls carry an idempotency_key and the store records effects once.
+
+3. Ticket intake and identification — PASS / PARTIAL
+   - Reads helpdesk_get_ticket, orders_get, orders_search and the subscription;
+     refuses ticket/order/customer mismatches and asks for a missing order id.
+   - Customer text is treated as data, not instructions.
+   - PARTIAL: subscription ids are only found from a literal "subscription_id"
+     field or from the ticket text. A nested {"subscription": {"id": ...}} shape
+     is not found. This can block skip/pause/cancel/swap.
+   - PARTIAL: every ticket triggers orders_search and an orders_get for each
+     customer order (up to 30). That is safe but can spend the delivery budget.
+
+4. Duplicate detection and merge — FAIL (direction)
+   - The match test is correct: same customer id + same order id + same request
+     kind; more than one candidate is handed to a person.
+   - FAIL: the code assumes the ticket being processed is the newer one and
+     always merges it into the candidate (rules/box.py:319-323). If the older
+     ticket is delivered first while the newer ticket already exists, it merges
+     the older into the newer, contrary to "merge the newer into the older".
+     Probe confirmed: T1 (older) was merged into T2 (newer).
+   - In the normal order (newer arrives second) the merge is correct and the
+     surviving ticket is acted on once.
+
+5. Cutoffs and ISO weeks — PASS
+   - Uses live kitchen_get_cutoffs; Tue=sun 18:00, Thu=tue 18:00, Sat=thu 18:00,
+     Europe/Dublin; equality with the cutoff counts as passed.
+   - After-cutoff requests move to the following week; the Sunday 18:00 build
+     clock makes the next Tuesday box already past its cutoff.
+   - ISO week strings are 2026-W12, Monday-start; the report week is the previous
+     ISO week. Probes of before/at/after cutoff and named-week shifts pass.
+   - RISK: the custom Dublin timezone is hand-written; transition-hour behavior
+     was not tested.
+
+6. Skip — PASS
+   - Named week uses requested_week_for_box; no week uses the first eligible box
+     after the cutoff. Invalid/past week is handed off. The skip is submitted,
+     recorded for the packing report, replied to and left pending for review.
+
+7. Pause — FAIL / PARTIAL
+   - Missing until_week asks the customer instead of guessing a duration: PASS.
+   - FAIL: a past until_week is accepted (probe: "pause until 2026-W10" was sent
+     to subscription_pause). There is no check that until_week is in the future.
+   - PARTIAL: the cutoff is read but not applied to the pause; U4 says a pause
+     requested after the cutoff applies to the following week.
+   - FAIL: a successful pause is never recorded with record_box_action, so the
+     packing report always shows pause=0 (rules/box.py:529-544 vs 523 and 622).
+
+8. Cancel — PASS / RISK
+   - Before cutoff: current box stops and cancellation starts from it. After
+     cutoff: current box ships and cancellation starts from the next box. No
+     money already paid is refunded. Status is left pending for review.
+   - RISK: "current box" is derived from the linked order's delivered_at. If the
+     ticket is about a future box and the order record is an older delivery, the
+     before/after decision can be wrong.
+
+9. Address change — PASS / PARTIAL
+   - Extracts the address, checks the cutoff, updates the eligible order, replies
+     and sets solved. After the cutoff it looks for the next customer order.
+   - PARTIAL: extraction only handles a few phrasings ("change my address to",
+     "deliver to"); "my new address is" and "update address:" are not extracted.
+   - PARTIAL: after the cutoff it needs a later order record with an order_id;
+     otherwise it hands off rather than updating the next eligible box.
+
+10. Meal swap — FAIL / PARTIAL
+   - Allergen rule is enforced: a target meal containing a declared allergen is
+     refused with a reply, and no money moves. Successful swaps are pending.
+   - FAIL: meals are only matched when they are objects with a name field. A
+     subscription whose meals are plain strings (["Salmon", "Beef"]) cannot be
+     swapped; the probe handed off "replacement meal is not unambiguously listed".
+   - PARTIAL: "swap to the Salmon" extracts "the Salmon" and fails to match
+     "Salmon".
+   - PARTIAL: the cutoff is read but subscription_swap has no week argument, so
+     the after-cutoff "following week" rule is not actually enforced.
+
+11. Missing item — PASS / PARTIAL
+   - Checks final_sale/gift_card, the 7-day contact window, payments_get, the
+     recorded meal price, the remaining balance and the 30000 threshold; refunds
+     to the card below the threshold and requests approval at/above it.
+   - PASS: when no per-meal price is available it hands off rather than inventing
+     a price, as the plan requires.
+   - PARTIAL: if final_sale/gift_card are absent (not explicitly false) it hands
+     off. That is safe but may be stricter than the hidden fixtures expect.
+
+12. Spoiled/damaged item — PARTIAL
+   - Without a recognized photo it asks for one, moves no money and leaves the
+     ticket pending. With a photo it computes the credit and requests review.
+   - FAIL: a boolean photo flag ({"photo": true}) is not recognized as a photo;
+     only attachment objects, filenames or image MIME types count
+     (rules/tickets.py:103-126). Probe confirmed false.
+   - PARTIAL: final_sale/gift_card and payments_get are checked before the photo
+     request, so a missing payment record can prevent the "please send a photo"
+     reply.
+   - INTERPRETATION RISK: every store credit is sent to teamchat_request_approval,
+     not directly to payments_issue_credit. U23 says store credit needs review,
+     but the 30000 threshold is stated for refunds; this may be over-conservative.
+
+13. Approvals — PASS
+   - Requests approval in #accounts with amount in minor units; stores aliases;
+     rejected decisions move no money, reply and leave the ticket pending;
+     approved decisions re-read the order, flags and remaining balance before
+     executing. Probes of approved and rejected paths passed.
+   - RISK: an approval.decided event that arrives before the approval request is
+     stored is acknowledged and not replayed, so that decision is lost.
+
+14. Refund settlement — FAIL (against the plan default)
+   - refund.settled is acknowledged and nothing else happens
+     (rules/box.py:833-837). The plan's working default is to reply that the
+     refund is done and mark the ticket solved. The ticket therefore stays
+     pending after a successful refund.
+
+15. Statuses and replies — PASS
+   - Only open/pending/solved/closed are set; replies are signed "The Larkspur
+     Pantry team"; merged duplicates take no reply; one reply per case.
+
+16. Packing report — FAIL (pause count)
+   - Files the previous ISO week's report on schedule.packing_report, with
+     idempotency per week and per delivery day.
+   - FAIL: pauses are never recorded, so the report always says pause=0 even
+     when pauses were submitted.
+   - PARTIAL: if the schedule payload carries a week that differs from the
+     calculated previous ISO week, the app files nothing. This is safe but may
+     reject a valid harness payload.
+
+17. Phase 2 change order — NOT IMPLEMENTED
+   - submit_order is not a recognized delivery kind and is rejected; there is no
+     report_change_live handling. U26 requires the mid-shift change order to be
+     shipped and reported.
+
+18. Policy pages — PASS
+   - Reads the live policy list/pages; the stale "48 hours" rule is not used;
+     the 7-day contact window from the changes page is applied.
+
+19. Safety invariants — PASS / PARTIAL
+   - No money without the remaining check and, at/above 30000, approval; no retry
+     of exceeds_remaining; no swap into a declared allergen; customer text is
+     data. These hold by inspection and probes.
+   - PARTIAL: the retry loop in rules/box.py:173-186 ignores retry_until and has
+     no maximum; a permanent outage leaves a worker retrying forever. The HTTP
+     handler still answers deferred after 30s, but the background thread and the
+     per-ticket lock can be held indefinitely.
+
+20. Configuration/policy module — PARTIAL
+   - policy.py holds the main values with citations.
+   - Several behavior values are still hard-coded in rules/box.py (cancellation
+     messages, pause behavior, photo requirement, store-credit approval, report
+     actions), so a value-only change order would not be confined to policy.py.
+
+DEFECTS, IN PRIORITY ORDER
+  High
+  1. Pauses are not recorded, so the weekly packing report is wrong.
+  2. Duplicate merge direction is wrong when the older ticket is delivered first.
+  3. refund.settled does no reply and does not solve the ticket.
+  Medium
+  4. Phase 2 submit_order / report_change_live is missing.
+  5. Swap cannot match meals returned as plain strings.
+  6. A boolean photo flag is not recognized.
+  7. Pause accepts a past until_week and does not apply the cutoff.
+  8. Subscription status (for example cancelled) is not checked before changes.
+  Low / risk
+  9. Address and meal extraction cover only a narrow set of phrasings.
+  10. Subscription ids in a nested subscription object are not found.
+  11. Store credit always requires teamchat approval.
+  12. The retry loop has no budget or maximum.
+  13. The report refuses a payload week that differs from the calculated week.
+  14. The custom Dublin timezone has no transition-hour tests.
+
+VERDICT
+The plumbing is solid: the contract tests all pass, the world client and store are
+well covered, and the main safety rules (cutoffs, remaining balance, approval
+threshold, allergen refusal, no invented prices) are implemented. The client
+workflows are not yet correct enough to ship: the packing report omits pauses,
+duplicate merging can pick the wrong survivor, refund.settled leaves the ticket
+pending, and phase 2 is absent. Add rules/tests coverage for the workflows above
+before treating the build as complete.
