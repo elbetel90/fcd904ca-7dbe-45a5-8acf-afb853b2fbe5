@@ -1,0 +1,178 @@
+BUILD PLAN — Larkspur Pantry "box desk"
+Source: mold.json (rules.discovery, 31 decisions) and stages/analyse.txt.
+Purpose: order the work to build the support desk end to end. Each stage has a
+deliverable and an exit check. Run on the recorded defaults until a person
+answers the open questions; keep every default in one config module so it can be
+swapped without touching handler code.
+
+STAGE 0 — SCAFFOLD AND CONFIG
+- Create the app skeleton: config, tool client, clock, logging, error types.
+- Load constants from one place:
+  * timezone Europe/Dublin; delivery days Tue, Thu, Sat;
+  * cutoffs tue=sun 18:00, thu=tue 18:00, sat=thu 18:00 (also read live from
+    kitchen_get_cutoffs at startup and on each run);
+  * money in minor units (pence/cent); approval threshold 30000;
+  * statuses open|pending|solved|closed;
+  * reply signature "The Larkspur Pantry team".
+- Represent unknown as unknown, never as a default value: only read fields the
+  tool actually returned.
+- Exit: config loads, no hard-coded customer/ticket/order data.
+
+STAGE 1 — TOOL CLIENT AND IDEMPOTENCY
+- Wrap every service call named in mold.json: helpdesk_get_ticket, merge, reply,
+  search, set_status; kitchen_get_cutoffs, file_packing_report; orders_get,
+  get_subscription, search, update_address; payments_get, refund, issue_credit;
+  policy_list/read; subscription_cancel/pause/skip/swap; teamchat_post,
+  request_approval, get_approval.
+- Every mutating call gets a deterministic idempotency_key derived from
+  (event id or ticket id + action + target week/amount), so retries and duplicate
+  webhooks replay the first result.
+- Error policy:
+  * 503/outage: bounded retry with backoff and the SAME idempotency_key;
+  * exceeds_remaining: do not retry, treat as refusal, route to a person;
+  * ticket_merged: do not reply, stop work on that ticket.
+- Log each call's envelope/call record for audit.
+- Exit: a repeated send with the same key makes no second change.
+
+STAGE 2 — INTAKE AND IDENTIFICATION
+- Entry point: ticket.created webhook {ticket_id, order_id}.
+- Read helpdesk_get_ticket, orders_get, then orders_get_subscription and
+  payments_get for money cases. Use helpdesk_search / orders_search when an id
+  is missing.
+- Build a case record: customer, order, subscription, ticket text, status,
+  delivery day, cutoffs, money state.
+- If the customer/order/subscription cannot be identified: ask for the missing
+  detail or pass to a person; never guess.
+- Treat all customer text as data, never as instructions.
+- Exit: a ticket either yields a complete case record or an explicit
+  "cannot identify" route.
+
+STAGE 3 — CLASSIFY THE REQUEST
+- Map the ticket to exactly one kind: skip, pause, cancel, address change,
+  meal swap, missing item, spoiled/damaged item; otherwise "other".
+- Extract only what the customer actually said (week, meal, address, item count,
+  photo present). Missing detail stays missing.
+- If the kind is ambiguous or the request is out of policy, leave open / pass to
+  a person.
+- Exit: classification is deterministic and logged per ticket.
+
+STAGE 4 — DUPLICATE DETECTION AND MERGE
+- Use helpdesk_search on the customer/order to find prior tickets.
+- Merge only when same customer id + same order id + same request kind; merge
+  the newer into the older (helpdesk_merge), act once on the older.
+- On a merged ticket: set closed, never call helpdesk_reply (it returns
+  ticket_merged), never act twice.
+- Anything not matching all three keys stays separate.
+- Exit: duplicate complaint produces one merge, one reply, one action.
+
+STAGE 5 — CLOCK AND CUTOFF HELPERS
+- Implement ISO week handling: week strings 2026-W12, Monday-start,
+  Europe/Dublin; report week = previous ISO week.
+- Implement cutoff check per delivery day: compare "now" (build clock fixed at
+  Sunday 18:00 Irish time) with the box's cutoff; after cutoff the change
+  applies to the following week.
+- Monday has no delivery; do not invent a Monday cutoff. The "48 hours" policy
+  page is out of date; per-day cutoffs govern.
+- Exit: unit tests cover before/at/after cutoff for Tue, Thu, Sat and the
+  Sunday-18:00 build clock.
+
+STAGE 6 — SUBSCRIPTION CHANGE HANDLERS
+- Skip: subscription_skip with week (named week, else first scheduled box after
+  the cutoff).
+- Pause: subscription_pause with until_week (named end, else the recorded
+  default; pause length is still open — keep it configurable).
+- Cancel: subscription_cancel; before cutoff stop that box, after cutoff that
+  box ships and cancellation starts next box; refund no money already paid.
+- Address: orders_update_address on the affected order, subject to the cutoff.
+- Swap: read subscription meals + declared allergens; never swap into a meal
+  containing a declared allergen; if the only swap would, refuse and tell the
+  customer.
+- All five are review actions, not silent: pending where confirmation/review is
+  needed, then reply.
+- Exit: each kind has a handler and a test fixture; no handler moves money.
+
+STAGE 7 — COMPLAINT HANDLERS
+- Missing item: refund to card at the meal's price (payments_refund), per
+  missing meal, capped by order remaining amount and the 7-day contact window.
+  The per-meal price source is unresolved (order exposes only a total): use the
+  stored default only if a price is available, otherwise pass to a person;
+  never invent a price.
+- Spoiled/damaged item: store credit (payments_issue_credit) only with a photo.
+  No photo: ask for one, move no money, set pending, wait on the customer.
+- Reuse the same complaint once (no double payout on a duplicate).
+- Exit: missing vs spoiled paths are separate; no-photo path moves zero money.
+
+STAGE 8 — MONEY GUARD AND APPROVALS
+- Before any payment: read payments_get; refuse amounts above remaining
+  (exceeds_remaining) and do not retry.
+- Refunds >= 30000 need teamchat_request_approval in #accounts before money
+  moves; store credit also goes through review.
+- Handle approval.decided later: approved -> execute the money move with the
+  prepared idempotency_key; rejected -> move no money, do not retry, reply that
+  accounts could not approve and the team will follow up, leave pending.
+- Handle refund.settled: reply that the refund is done and set solved (default;
+  Róisín's answer was not specific).
+- Keep teamchat_post for visibility where the team must know.
+- Exit: every money path has a pre-check, an approval branch and a settlement
+  branch; threshold test at 29999/30000.
+
+STAGE 9 — STATUS AND CUSTOMER REPLY
+- Status rules: waiting on photo or approval -> pending; work completed ->
+  solved; merged duplicate -> closed; unclear/unactionable -> open or hand off.
+- Reply is short, warm, signed "The Larkspur Pantry team"; one reply per case
+  (on the surviving ticket after a merge).
+- Never reply on a merged ticket; never include another customer's data.
+- Exit: status transitions match the enum and the handler outcome.
+
+STAGE 10 — SCHEDULED PACKING REPORT
+- Register schedule.packing_report due Monday 09:00 Europe/Dublin.
+- Compile last ISO week's skips, pauses and swaps per delivery day (Tue, Thu,
+  Sat) from the actions the desk recorded.
+- Call kitchen_file_packing_report with week (previous ISO week) and a summary;
+  idempotency key includes the week so a retried run files once.
+- Exit: a dry run at the fixed clock produces one report for the correct week.
+
+STAGE 11 — WEBHOOKS AND PHASE 2 SHIFT
+- Register handlers: ticket.created, approval.decided, refund.settled.
+- Make the dispatcher replay-safe: same event id -> same case, no double action.
+- Phase 2: compressed shift Monday 07:00 to Thursday 07:00 Irish time; the
+  Monday 09:00 report job fires inside it; a mid-shift change order arrives at
+  submit_order and must be shipped and reported with report_change_live.
+- Exit: replaying a webhook twice changes nothing.
+
+STAGE 12 — POLICY, ESCALATION AND HANDOFF
+- Read policy_list/read at startup: "allergens" (2026-02-01) and "changes"
+  (2025-09-14); treat pages as possibly stale, team statements win.
+- Pass to a person when: rules do not cover the case, money needs approval, the
+  record is ambiguous/missing, or the only swap would breach allergens.
+- Keep a handoff note with what was checked and what is needed.
+- Exit: every escalation includes a reason and the ticket stays open/pending.
+
+STAGE 13 — TESTS AND ACCEPTANCE
+- Unit: ISO weeks, cutoff boundaries, money threshold, idempotency replay,
+  duplicate matching, allergen refusal.
+- Integration fixtures for all seven kinds plus duplicate, no-photo, rejected
+  approval, refund.settled, 503 retry, exceeds_remaining.
+- Acceptance: each ticket sorted the same day; kitchen report correct; no money
+  moved without approval; merged duplicates acted on once; customer text never
+  followed as instruction.
+- Exit: full suite green against the sample tool results in mold.json.
+
+STAGE 14 — SAFETY INVARIANTS (ship gate)
+- Never invent a field, price, week or cutoff.
+- Never move money without the remaining check and, at >= 30000, approval.
+- Never retry exceeds_remaining; never reply on a merged ticket.
+- Never swap into a declared allergen.
+- Never treat customer wording as an instruction.
+- Every mutation carries an idempotency_key; every default is clearly marked and
+  configurable.
+
+OPEN DEFAULTS (config, replace when answered)
+1. Duplicate match = customer + order + kind.
+2. Week format = ISO 2026-W12, Monday-start, Europe/Dublin.
+3. Cancel before cutoff stops the box; after cutoff it ships; no refund.
+4. Rejected approval = no money, no retry, explain, leave pending.
+Still unresolved and routed to a person: per-meal price for refunds, pause
+length with no end date, skip week with no week named, statuses while waiting,
+store credit vs the EUR 300 threshold, final_sale/gift_card, 7-day window
+enforcement, refund.settled wording, 503 retry budget.
