@@ -3,10 +3,15 @@
 Each constant cites the client statement or documented default that governs it.
 """
 
+# Change order C2: the changed values below apply from this virtual time.
+POLICY_CHANGE_EFFECTIVE_AT = "2026-03-10T13:00:00Z"
+
 # Decision U2/U3: delivery days and Europe/Dublin packing cutoffs.
 TIME_ZONE = "Europe/Dublin"
 DELIVERY_DAYS = ("tue", "thu", "sat")
-CUTOFFS = {"tue": ("sun", "18:00"), "thu": ("tue", "18:00"), "sat": ("thu", "18:00")}
+CUTOFFS_BEFORE_CHANGE = {"tue": ("sun", "18:00"), "thu": ("tue", "18:00"), "sat": ("thu", "18:00")}
+# Change order C2: Thursday's cutoff moves from Tuesday 18:00 to Tuesday 12:00.
+CUTOFFS = {"tue": ("sun", "18:00"), "thu": ("tue", "12:00"), "sat": ("thu", "18:00")}
 
 # Decision O2: safe default for week arguments; Decision U7: report last ISO week.
 ISO_WEEK_FORMAT = "%G-W%V"
@@ -23,12 +28,17 @@ REPLY_TONE = "short and warm"
 # sampled changes policy, not superseded by a team answer).
 COMPLAINT_WINDOW_DAYS = 7
 MISSING_ITEM_ACTION = "refund"
-SPOILED_ITEM_ACTION = "store_credit"
+# Change order C2: after the change, spoiled items with a photo are refunded.
+SPOILED_ITEM_ACTION = "refund"
+SPOILED_ITEM_ACTION_BEFORE_CHANGE = "store_credit"
 SPOILED_ITEM_REQUIRES_PHOTO = True
 
-# Decision U16: card refunds at or above EUR 300.00 need Aoife's approval;
+# Decision U16: other card refunds at or above EUR 300.00 still need Aoife's approval;
 # all amounts sent to money/approval tools are minor units (U22).
-REFUND_APPROVAL_THRESHOLD_MINOR = 30000
+STANDARD_REFUND_APPROVAL_THRESHOLD_MINOR = 30000
+# Change order C2: missing-item refunds over EUR 20.00 need Aoife's approval.
+REFUND_APPROVAL_THRESHOLD_MINOR = 2000
+MISSING_ITEM_APPROVAL_THRESHOLD_MINOR = REFUND_APPROVAL_THRESHOLD_MINOR
 MINOR_UNITS_PER_EURO = 100
 APPROVAL_CHANNEL = "accounts"
 APPROVAL_CURRENCY = "EUR"

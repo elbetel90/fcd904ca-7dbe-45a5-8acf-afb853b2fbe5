@@ -74,6 +74,37 @@ def parse_virtual_now(value, tz_name=policy.TIME_ZONE):
     return moment.astimezone(zone)
 
 
+def change_is_effective(ticket_opened_at):
+    """Whether a ticket opened at this virtual time follows change order C2."""
+    if not ticket_opened_at:
+        return False
+    try:
+        opened = parse_virtual_now(ticket_opened_at, policy.TIME_ZONE)
+        changed = parse_virtual_now(policy.POLICY_CHANGE_EFFECTIVE_AT, policy.TIME_ZONE)
+    except (UnknownCutoff, ValueError, TypeError):
+        return False
+    return opened >= changed
+
+
+def policy_cutoffs_for(ticket_opened_at):
+    """The cutoff values that governed when the ticket was opened."""
+    if change_is_effective(ticket_opened_at):
+        return policy.CUTOFFS
+    return policy.CUTOFFS_BEFORE_CHANGE
+
+
+def apply_policy_cutoffs(cutoffs, ticket_opened_at):
+    """Keep the live kitchen response, but apply the client's dated cutoff values."""
+    if not isinstance(cutoffs, dict) or not isinstance(cutoffs.get("cutoffs"), dict):
+        return cutoffs
+    effective = dict(cutoffs)
+    values = dict(cutoffs["cutoffs"])
+    for day, (cutoff_day, cutoff_time) in policy_cutoffs_for(ticket_opened_at).items():
+        values[day] = "%s %s" % (cutoff_day, cutoff_time)
+    effective["cutoffs"] = values
+    return effective
+
+
 def normalize_delivery_day(value):
     if not isinstance(value, str):
         return None

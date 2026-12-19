@@ -15,8 +15,9 @@ from . import policy
 from .approvals import approval_request_arguments, collect_id_like_values, decision_identifiers
 from .complaints import (MissingRecordValue, eligible_order_flags, euro, is_within_remaining,
                          missing_quantity, price_for_meal, remaining_minor, within_contact_window)
-from .cutoffs import (UnknownCutoff, effective_delivery_date, normalize_delivery_day,
-                      parse_iso_week, parse_virtual_now, requested_week_for_box, week_string,
+from .cutoffs import (UnknownCutoff, apply_policy_cutoffs, change_is_effective,
+                      effective_delivery_date, normalize_delivery_day, parse_iso_week,
+                      parse_virtual_now, requested_week_for_box, week_string,
                       cutoff_for_delivery)
 from .packing import report_for_delivery
 from .tickets import (classify_request, extract_address, extract_pause_end_week, extract_target_meal,
@@ -82,6 +83,16 @@ def _ticket_text(ticket_result):
         if isinstance(record.get("text"), str) and record["text"]:
             return record["text"]
     return ""
+
+
+def _ticket_opened_at(ticket_result, fallback):
+    """The ticket's own opening time when returned, otherwise the delivery's virtual time."""
+    for record in _records(ticket_result):
+        for key in ("opened_at", "created_at", "created"):
+            value = record.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return fallback
 
 
 def _nested_record(response, name):
@@ -252,6 +263,7 @@ class BoxDesk:
             return self._finish(ticket_id, "Ticket is already merged; no reply or action was taken.")
 
         text = _ticket_text(ticket_response)
+        opened_at = _ticket_opened_at(ticket_response, virtual_now)
         request_kind = classify_request(ticket_response)
         order_id = payload.get("order_id") if isinstance(payload.get("order_id"), str) else None
         recorded_ticket_order = _field_values(ticket_response, ("order_id",))
@@ -318,6 +330,7 @@ class BoxDesk:
                         candidates.append((other_id, other_response))
             if len(candidates) == 1:
                 primary_ticket_id, primary_ticket = candidates[0]
+                opened_at = _ticket_opened_at(primary_ticket, opened_at)
                 merged = self._mutate(ticket_id, "merge_into_" + primary_ticket_id, "helpdesk_merge", {
                     "ticket_id": ticket_id, "into_ticket_id": primary_ticket_id,
                 })
@@ -367,12 +380,12 @@ class BoxDesk:
             # set for context and use only page ids the tool actually returns.
             self._read_policy_pages(("changes",))
             return self._complaint(primary_ticket_id, request_kind, text, ticket_response,
-                                   order_id, order_response, subscription_response, virtual_now)
+                                   order_id, order_response, subscription_response, opened_at)
         if request_kind == "swap":
             self._read_policy_pages(("allergens",))
         return self._change_box(primary_ticket_id, request_kind, text, order_id,
                                 order_response, subscription_id, subscription_response,
-                                subscription, virtual_now, cutoffs, related_order_records)
+                                subscription, opened_at, cutoffs, related_order_records)
 
     def _read_policy_pages(self, wanted):
         try:
@@ -449,6 +462,7 @@ class BoxDesk:
         except UnknownCutoff:
             return self._handoff(ticket_id, "We couldn't verify the request time, so no change was made.",
                                  "virtual clock is missing or invalid")
+        cutoffs = apply_policy_cutoffs(cutoffs, virtual_now)
         day = self._delivery_day(order_response, subscription_response)
         if not day:
             order_date = self._delivery_date(order_response)
@@ -647,13 +661,15 @@ class BoxDesk:
         if isinstance(payment_response, dict) and payment_response.get("refused"):
             return self._handoff(ticket_id, "We couldn't verify the order's remaining payment balance, so no money was moved.",
                                  "payment record is unavailable")
+        change_applies = change_is_effective(virtual_now)
         has_photo = has_photo_attachment(ticket_response)
         if kind == "spoiled_item" and not has_photo:
+            money_label = "card refund" if change_applies else "store credit"
             return self._handoff(ticket_id,
-                                 "Please reply with a photo of the spoiled or damaged meal. We haven't issued store credit or moved any money.",
-                                 "store credit requires a photo under the spoiled/damaged item rule",
+                                 "Please reply with a photo of the spoiled or damaged meal. We haven't issued a %s or moved any money." % money_label,
+                                 "a photo is required for a spoiled/damaged item %s" % money_label,
                                  waiting=True,
-                                 applied_rules=("Spoiled and damaged meals receive store credit only with a photo.",))
+                                 applied_rules=("Spoiled and damaged meals receive a %s only with a photo." % money_label,))
 
         try:
             meal_name, unit_price = price_for_meal(order_response, subscription_response, text)
@@ -677,7 +693,15 @@ class BoxDesk:
             action_tool = "payments_refund"
             action_reason = "Missing meal refund at the recorded meal price"
             rule_amount = "Missing meals are refunded to the card at the recorded meal price, per meal."
-            needs_approval = amount >= policy.REFUND_APPROVAL_THRESHOLD_MINOR
+            if change_applies:
+                needs_approval = amount > policy.MISSING_ITEM_APPROVAL_THRESHOLD_MINOR
+            else:
+                needs_approval = amount >= policy.STANDARD_REFUND_APPROVAL_THRESHOLD_MINOR
+        elif change_applies:
+            action_tool = "payments_refund"
+            action_reason = "Spoiled or damaged meal card refund at the recorded meal price"
+            rule_amount = "Spoiled/damaged meals are refunded to the card at the recorded meal price, only with a photo."
+            needs_approval = amount >= policy.STANDARD_REFUND_APPROVAL_THRESHOLD_MINOR
         else:
             action_tool = "payments_issue_credit"
             action_reason = "Spoiled or damaged meal store credit at the recorded meal price"
@@ -695,11 +719,12 @@ class BoxDesk:
         }, amount)
         if isinstance(result, dict) and result.get("refused"):
             code = result.get("error")
+            money_label = "refund" if action_tool == "payments_refund" else "store credit"
             return self._handoff(ticket_id,
-                                 "The payment service did not approve the requested %s, so no additional money was moved. Our team will follow up." % ("refund" if kind == "missing_item" else "store credit"),
+                                 "The payment service did not approve the requested %s, so no additional money was moved. Our team will follow up." % money_label,
                                  "payment tool refused the action: " + str(code),
                                  applied_rules=(rule_amount, "A refund cannot exceed the recorded remaining balance."))
-        if kind == "missing_item":
+        if action_tool == "payments_refund":
             message = "We've requested a card refund of %s for %s at its recorded meal price. It is awaiting settlement; no other amount was charged." % (euro(amount), meal_name)
             self._reply(ticket_id, "refund_requested", message)
             self._status(ticket_id, policy.STATUS_WAITING, "refund_settlement")

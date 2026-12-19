@@ -114,6 +114,8 @@ def has_photo_attachment(ticket):
             value = record[key]
             values = value if isinstance(value, list) else [value]
             for item in values:
+                if item is True:
+                    return True
                 if isinstance(item, dict):
                     content_type = str(item.get("content_type", item.get("mime_type", ""))).casefold()
                     filename = str(item.get("filename", item.get("name", ""))).casefold()
